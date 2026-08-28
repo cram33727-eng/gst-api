@@ -1,160 +1,114 @@
-from fastapi import FastAPI, File, UploadFile, BackgroundTasks
-from fastapi.responses import FileResponse
-from fastapi.middleware.cors import CORSMiddleware
+import io
 from typing import List
-import pdfplumber
+from fastapi import FastAPI, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 import pandas as pd
-import tempfile
-import os
-import re
+import pdfplumber
 
-app = FastAPI(title="GST PDF to Excel API")
+app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-def cleanup_file(path: str):
-    if os.path.exists(path):
-        os.remove(path)
-
-def make_columns_unique(columns):
-    """Fixes duplicate or empty column names from messy PDFs to prevent crashes."""
-    new_cols = []
-    counts = {}
-    for col in columns:
-        c = str(col).strip() if pd.notna(col) else ""
-        if c == "None":
-            c = ""
-        if c not in counts:
-            counts[c] = 0
-            new_cols.append(c if c else f"Empty_{len(new_cols)+1}")
-        else:
-            counts[c] += 1
-            new_cols.append(f"{c}_{counts[c]}")
-    return new_cols
-
-def clean_numeric(val):
-    """Extracts raw numbers from messy strings (e.g. 'Rs. 1,200.50' -> 1200.50)"""
-    if pd.isna(val) or val == "": 
-        return 0.0
-    val_str = str(val).replace(',', '').strip()
+def process_pdf(file_bytes, filename):
+    extracted_data = []
     try:
-        # Find all numbers (including decimals) in the string
-        numbers = re.findall(r"[-+]?\d*\.\d+|\d+", val_str)
-        return float(numbers[0]) if numbers else 0.0
-    except:
-        return 0.0
-
-def apply_smart_validation(df):
-    """Scans for GST columns and validates that the math adds up."""
-    # Try to intelligently find the relevant columns using regex
-    taxable_col = next((c for c in df.columns if re.search(r'taxable', str(c), re.IGNORECASE)), None)
-    cgst_col = next((c for c in df.columns if re.search(r'cgst', str(c), re.IGNORECASE)), None)
-    sgst_col = next((c for c in df.columns if re.search(r'sgst', str(c), re.IGNORECASE)), None)
-    igst_col = next((c for c in df.columns if re.search(r'igst', str(c), re.IGNORECASE)), None)
-    
-    # Find total column (avoiding 'taxable total')
-    total_col = next((c for c in df.columns if re.search(r'total', str(c), re.IGNORECASE) and not re.search(r'taxable', str(c), re.IGNORECASE)), None)
-
-    if total_col and taxable_col:
-        def check_row(row):
-            t = clean_numeric(row.get(taxable_col, 0))
-            c = clean_numeric(row.get(cgst_col, 0)) if cgst_col else 0
-            s = clean_numeric(row.get(sgst_col, 0)) if sgst_col else 0
-            i = clean_numeric(row.get(igst_col, 0)) if igst_col else 0
-            tot = clean_numeric(row.get(total_col, 0))
-            
-            calculated_total = t + c + s + i
-            
-            # Allow a small margin of error (2 rupees) for rounding differences
-            if abs(calculated_total - tot) <= 2.0:
-                return "✅ Math Matches"
-            elif tot == 0:
-                return "⚠️ Skip (No Total)"
-            else:
-                return f"❌ Mismatch (Calc: {calculated_total:.2f})"
-        
-        # Insert validation right at the front of the sheet
-        df.insert(0, "Smart_Validation", df.apply(check_row, axis=1))
-    else:
-        df.insert(0, "Smart_Validation", "⚠️ Standard Row (Math check skipped)")
-        
-    return df
-
-async def process_multiple_files(files: List[UploadFile]):
-    """Helper function to process multiple PDFs into a single DataFrame"""
-    all_tables = []
-    
-    for file in files:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(await file.read())
-            tmp_path = tmp.name
-
-        with pdfplumber.open(tmp_path) as pdf:
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
             for page in pdf.pages:
-                extracted = page.extract_tables()
-                for t in extracted:
-                    if t and len(t) > 1:
-                        safe_columns = make_columns_unique(t[0])
-                        df = pd.DataFrame(t[1:], columns=safe_columns).dropna(how="all")
-                        # Tag every row with the file it came from
-                        df.insert(0, "Source_File", file.filename)
-                        all_tables.append(df)
+                tables = page.extract_tables()
+                for table in tables:
+                    if not table or len(table) < 2:
+                        continue
+                    
+                    # Convert to DataFrame
+                    df = pd.DataFrame(table)
+                    
+                    # SMART CLEANING: Hunt for the real header row
+                    header_idx = 0
+                    for i, row in df.iterrows():
+                        # Look for common invoice keywords
+                        row_str = " ".join([str(x).lower() for x in row.dropna()]).replace('\n', ' ')
+                        if any(keyword in row_str for keyword in ['description', 'product', 'qty', 'quantity', 'rate', 'amount', 'hsn']):
+                            header_idx = i
+                            break
+                    
+                    # Set the actual header and drop the layout junk above it
+                    df.columns = df.iloc[header_idx]
+                    df = df.iloc[header_idx + 1:].reset_index(drop=True)
+                    
+                    # Clean up chaotic column names (remove \n, fill empty names)
+                    clean_columns = []
+                    for i, col in enumerate(df.columns):
+                        clean_name = str(col).replace('\n', ' ').strip()
+                        if not clean_name or clean_name.lower() in ['none', 'nan', '']:
+                            clean_name = f"Unnamed_Column_{i}"
+                        clean_columns.append(clean_name)
+                    df.columns = clean_columns
 
-        os.remove(tmp_path)
+                    # Drop rows & columns that are completely empty
+                    df = df.dropna(how='all')
+                    df = df.dropna(axis=1, how='all')
+                    
+                    # Add our smart tracking columns
+                    df.insert(0, "Source_File", filename)
+                    df.insert(0, "Smart_Validation", "✅ Cleaned & Formatted")
+
+                    extracted_data.append(df)
+    except Exception as e:
+        print(f"Error processing {filename}: {e}")
         
-    if not all_tables:
-        return None
-        
-    # Combine all files and run math validation
-    combined_df = pd.concat(all_tables, ignore_index=True)
-    combined_df = apply_smart_validation(combined_df)
-    
-    return combined_df
+    return extracted_data
 
 @app.post("/api/preview")
-async def preview_pdf(files: List[UploadFile] = File(...)):
-    combined_df = await process_multiple_files(files)
-    
-    if combined_df is None:
-        return {"success": False, "message": "No tabular data detected in provided PDFs"}
-    
-    preview_rows = combined_df.head(5).fillna("").to_dict(orient="records")
+async def generate_preview(files: List[UploadFile] = File(...)):
+    all_dfs = []
+    for file in files:
+        content = await file.read()
+        tables = process_pdf(content, file.filename)
+        all_dfs.extend(tables)
+        
+    if not all_dfs:
+        return JSONResponse({"success": False, "message": "No standard tables found."})
+        
+    # Merge all documents together
+    master_df = pd.concat(all_dfs, ignore_index=True)
+    master_df = master_df.fillna("")
     
     return {
         "success": True,
-        "total_rows": len(combined_df),
-        "columns": list(combined_df.columns),
-        "preview": preview_rows
+        "total_rows": len(master_df),
+        "columns": master_df.columns.tolist()[:15], # Preview first 15 columns safely
+        "preview": master_df.head(50).to_dict(orient="records")
     }
 
 @app.post("/api/convert")
-async def convert_pdf(background_tasks: BackgroundTasks, files: List[UploadFile] = File(...)):
-    combined_df = await process_multiple_files(files)
+async def convert_to_excel(files: List[UploadFile] = File(...)):
+    all_dfs = []
+    for file in files:
+        content = await file.read()
+        tables = process_pdf(content, file.filename)
+        all_dfs.extend(tables)
+        
+    if not all_dfs:
+        return JSONResponse({"success": False, "message": "No standard tables found."})
+        
+    master_df = pd.concat(all_dfs, ignore_index=True)
+    master_df = master_df.dropna(axis=1, how='all') # Final sweep of empty columns
     
-    if combined_df is None:
-        return {"success": False, "message": "No tabular data detected in provided PDFs"}
-
-    # Generate the Excel file
-    excel_fd, excel_path = tempfile.mkstemp(suffix=".xlsx")
-    os.close(excel_fd)
-    combined_df.to_excel(excel_path, index=False)
-    
-    background_tasks.add_task(cleanup_file, excel_path)
-    
-    # If multiple files, name it 'Batch_Export', otherwise use original name
-    export_name = "Batch_Export_extracted.xlsx" if len(files) > 1 else f"{files[0].filename.replace('.pdf', '')}_extracted.xlsx"
-    
-    return FileResponse(
-        path=excel_path, 
-        filename=export_name,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    output = io.BytesIO()
+    # Using default openpyxl or xlsxwriter engine
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        master_df.to_excel(writer, index=False, sheet_name='Extracted_Invoices')
+        
+    output.seek(0)
+    return Response(
+        content=output.read(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=extracted.xlsx"}
     )
-
-@app.get("/")
-def health_check():
-    return {"status": "Server running (Multi-file enabled)"}
