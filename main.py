@@ -6,7 +6,6 @@ from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 import pandas as pd
-import pdfplumber
 import google.generativeai as genai
 
 app = FastAPI()
@@ -19,37 +18,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Configure Gemini AI using the secure environment variable
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
 
 def extract_with_gemini(file_bytes, filename):
-    """Sends PDF text to Gemini AI to extract structured GST line items."""
-    text = ""
-    try:
-        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-            for page in pdf.pages:
-                page_text = page.extract_text()
-                if page_text:
-                    text += page_text + "\n"
-    except Exception as e:
-        print(f"Error reading PDF {filename}: {e}")
-        return []
-
-    if not text.strip():
-        return []
-
-    prompt = f"""
+    """Sends the RAW PDF file directly to Gemini Vision to extract structured GST line items."""
+    prompt = """
     You are an expert AI accountant and data extractor for Indian GST Invoices.
-    Analyze the invoice text below and extract all product/item line items into a strict JSON array format.
+    Read the attached PDF visually and extract all product/item line items into a strict JSON array format.
+    Ignore delivery notes, summary totals, or terms and conditions. Only extract the physical items being billed.
     
     If an invoice has multiple items, return multiple objects in the array.
     If a field is missing, use an empty string "". Do not guess values.
 
-    Return ONLY a valid JSON array matching this exact schema:
+    Return ONLY a valid JSON array matching this exact schema exactly:
     [
-      {{
+      {
         "Invoice_No": "string",
         "Invoice_Date": "string",
         "GSTIN": "string",
@@ -59,32 +44,35 @@ def extract_with_gemini(file_bytes, filename):
         "Rate": "string",
         "Taxable_Value": "string",
         "Total_Amount": "string"
-      }}
+      }
     ]
-
-    Invoice Text:
-    {text}
     """
 
     try:
+        # Load the Gemini 1.5 Flash model
         model = genai.GenerativeModel('gemini-1.5-flash')
-        response = model.generate_content(prompt)
-        cleaned_text = response.text.strip()
         
-        # Strip markdown code blocks if the model included them
-        if cleaned_text.startswith("```json"):
-            cleaned_text = cleaned_text[7:]
-        if cleaned_text.startswith("```"):
-            cleaned_text = cleaned_text[3:]
-        if cleaned_text.endswith("```"):
-            cleaned_text = cleaned_text[:-3]
-            
-        items = json.loads(cleaned_text.strip())
+        # Package the raw PDF bytes for Native Vision
+        contents = [
+            {
+                "mime_type": "application/pdf",
+                "data": file_bytes
+            },
+            prompt
+        ]
+        
+        # Force strict JSON output so the app never breaks
+        response = model.generate_content(
+            contents, 
+            generation_config={"response_mime_type": "application/json"}
+        )
+        
+        items = json.loads(response.text)
         
         formatted_rows = []
         for item in items:
             formatted_rows.append({
-                "Status": "✅ AI Verified",
+                "Status": "✅ AI Vision Verified",
                 "Source_File": filename,
                 "Invoice_No": item.get("Invoice_No", ""),
                 "Invoice_Date": item.get("Invoice_Date", ""),
@@ -98,7 +86,7 @@ def extract_with_gemini(file_bytes, filename):
             })
         return formatted_rows
     except Exception as e:
-        print(f"AI Extraction Error for {filename}: {e}")
+        print(f"AI Vision Extraction Error for {filename}: {e}")
         return []
 
 @app.post("/api/preview")
