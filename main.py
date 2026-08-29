@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import tempfile
 from typing import List
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,21 +19,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Configure Gemini AI 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
 
 def extract_with_gemini(file_bytes, filename):
-    """Sends the RAW PDF file directly to Gemini Vision to extract structured GST line items."""
     prompt = """
     You are an expert AI accountant and data extractor for Indian GST Invoices.
-    Read the attached PDF visually and extract all product/item line items into a strict JSON array format.
+    Read the attached document visually and extract all product/item line items into a strict JSON array format.
     Ignore delivery notes, summary totals, or terms and conditions. Only extract the physical items being billed.
     
     If an invoice has multiple items, return multiple objects in the array.
     If a field is missing, use an empty string "". Do not guess values.
 
-    Return ONLY a valid JSON array matching this exact schema exactly:
+    Return ONLY a valid JSON array matching this exact schema:
     [
       {
         "Invoice_No": "string",
@@ -49,24 +50,32 @@ def extract_with_gemini(file_bytes, filename):
     """
 
     try:
-        # Load the Gemini 1.5 Flash model
         model = genai.GenerativeModel('gemini-1.5-flash')
         
-        # Package the raw PDF bytes for Native Vision
-        contents = [
-            {
-                "mime_type": "application/pdf",
-                "data": file_bytes
-            },
-            prompt
-        ]
+        # 1. Save the file temporarily to use the official Google File API
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(file_bytes)
+            tmp_path = tmp.name
+            
+        try:
+            # 2. Securely upload the file to Gemini's vision engine
+            gemini_file = genai.upload_file(path=tmp_path, display_name=filename)
+            
+            # 3. Request structured JSON data
+            response = model.generate_content(
+                [gemini_file, prompt], 
+                generation_config={"response_mime_type": "application/json"}
+            )
+            
+            # 4. Clean up the file from Google's servers immediately
+            genai.delete_file(gemini_file.name)
+            
+        finally:
+            # Always delete the local temporary file to free up server memory
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
         
-        # Force strict JSON output so the app never breaks
-        response = model.generate_content(
-            contents, 
-            generation_config={"response_mime_type": "application/json"}
-        )
-        
+        # 5. Parse the AI response
         items = json.loads(response.text)
         
         formatted_rows = []
@@ -74,31 +83,44 @@ def extract_with_gemini(file_bytes, filename):
             formatted_rows.append({
                 "Status": "✅ AI Vision Verified",
                 "Source_File": filename,
-                "Invoice_No": item.get("Invoice_No", ""),
-                "Invoice_Date": item.get("Invoice_Date", ""),
-                "GSTIN": item.get("GSTIN", ""),
-                "Item_Description": item.get("Item_Description", ""),
-                "HSN_SAC": item.get("HSN_SAC", ""),
-                "Quantity": item.get("Quantity", ""),
-                "Rate": item.get("Rate", ""),
-                "Taxable_Value": item.get("Taxable_Value", ""),
-                "Total_Amount": item.get("Total_Amount", "")
+                "Invoice_No": str(item.get("Invoice_No", "")),
+                "Invoice_Date": str(item.get("Invoice_Date", "")),
+                "GSTIN": str(item.get("GSTIN", "")),
+                "Item_Description": str(item.get("Item_Description", "")),
+                "HSN_SAC": str(item.get("HSN_SAC", "")),
+                "Quantity": str(item.get("Quantity", "")),
+                "Rate": str(item.get("Rate", "")),
+                "Taxable_Value": str(item.get("Taxable_Value", "")),
+                "Total_Amount": str(item.get("Total_Amount", ""))
             })
-        return formatted_rows
+        return formatted_rows, None
+        
     except Exception as e:
-        print(f"AI Vision Extraction Error for {filename}: {e}")
-        return []
+        # Pass the exact Python error back so we can see what broke
+        print(f"Extraction Error for {filename}: {e}")
+        return [], str(e)
 
 @app.post("/api/preview")
 async def generate_preview(files: List[UploadFile] = File(...)):
+    # Safety Check
+    if not GEMINI_API_KEY:
+        return JSONResponse({"success": False, "message": "Server Error: GEMINI_API_KEY environment variable is missing on Render."})
+
     all_rows = []
+    errors = []
+    
     for file in files:
         content = await file.read()
-        rows = extract_with_gemini(content, file.filename)
-        all_rows.extend(rows)
+        rows, err = extract_with_gemini(content, file.filename)
+        if rows:
+            all_rows.extend(rows)
+        if err:
+            errors.append(f"{file.filename}: {err}")
         
     if not all_rows:
-        return JSONResponse({"success": False, "message": "AI could not extract structured line items from these PDFs."})
+        # Print the exact error on the red banner
+        error_msg = " | ".join(errors) if errors else "AI returned empty data."
+        return JSONResponse({"success": False, "message": f"AI Error: {error_msg}"})
         
     master_df = pd.DataFrame(all_rows).fillna("")
     
@@ -114,8 +136,9 @@ async def convert_to_excel(files: List[UploadFile] = File(...)):
     all_rows = []
     for file in files:
         content = await file.read()
-        rows = extract_with_gemini(content, file.filename)
-        all_rows.extend(rows)
+        rows, err = extract_with_gemini(content, file.filename)
+        if rows:
+            all_rows.extend(rows)
         
     if not all_rows:
         return JSONResponse({"success": False, "message": "No valid data found."})
