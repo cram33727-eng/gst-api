@@ -1,11 +1,13 @@
 import io
-import re
+import os
+import json
 from typing import List
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 import pandas as pd
 import pdfplumber
+import google.generativeai as genai
 
 app = FastAPI()
 
@@ -17,108 +19,100 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def extract_metadata(text):
-    """Extracts Invoice No, Date, and GSTIN from raw page text."""
-    inv_no, inv_date, gstin = "", "", ""
-    
-    inv_match = re.search(r'(?:Invoice\s*(?:No|Number|#)|Bill\s*No)[\s.:]+([A-Za-z0-9\/-]+)', text, re.IGNORECASE)
-    if inv_match:
-        inv_no = inv_match.group(1).strip()
+# Configure Gemini AI using the secure environment variable
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
 
-    date_match = re.search(r'(?:Date|Dated)[\s.:]+([0-9]{1,2}[-\/.][0-9]{1,2}[-\/.][0-9]{2,4}|[0-9]{1,2}\s+[A-Za-z]+\s+[0-9]{2,4})', text, re.IGNORECASE)
-    if date_match:
-        inv_date = date_match.group(1).strip()
-        
-    gst_match = re.search(r'\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1})\b', text)
-    if gst_match:
-        gstin = gst_match.group(1).strip()
-
-    return inv_no, inv_date, gstin
-
-def process_pdf(file_bytes, filename):
-    extracted_rows = []
+def extract_with_gemini(file_bytes, filename):
+    """Sends PDF text to Gemini AI to extract structured GST line items."""
+    text = ""
     try:
         with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
             for page in pdf.pages:
-                text = page.extract_text() or ""
-                inv_no, inv_date, gstin = extract_metadata(text)
-                
-                tables = page.extract_tables()
-                for table in tables:
-                    if not table or len(table) < 2:
-                        continue
-                    
-                    df = pd.DataFrame(table)
-                    header_idx = -1
-                    
-                    # Locate table headers
-                    for i, row in df.iterrows():
-                        row_str = " ".join([str(x).lower() for x in row.dropna()]).replace('\n', ' ')
-                        if any(k in row_str for k in ['description', 'item', 'product', 'particulars', 'qty', 'quantity', 'rate', 'amount']):
-                            header_idx = i
-                            break
-                    
-                    if header_idx == -1:
-                        continue
-                    
-                    headers = [str(col).replace('\n', ' ').strip().lower() for col in df.iloc[header_idx]]
-                    data_rows = df.iloc[header_idx + 1:].values
-                    
-                    # Column index resolution
-                    desc_idx = next((i for i, h in enumerate(headers) if any(k in h for k in ['desc', 'item', 'particular', 'product'])), None)
-                    hsn_idx = next((i for i, h in enumerate(headers) if 'hsn' in h or 'sac' in h), None)
-                    qty_idx = next((i for i, h in enumerate(headers) if 'qty' in h or 'quantity' in h), None)
-                    rate_idx = next((i for i, h in enumerate(headers) if 'rate' in h or 'price' in h), None)
-                    taxable_idx = next((i for i, h in enumerate(headers) if 'taxable' in h), None)
-                    amount_idx = next((i for i, h in enumerate(headers) if 'amount' in h or 'total' in h), None)
-
-                    for row in data_rows:
-                        # Skip empty rows or summary/total rows
-                        row_text = " ".join([str(x).lower() for x in row if x is not None])
-                        if not row_text.strip() or any(term in row_text for term in ['total', 'amount chargeable', 'tax amount', 'round off', 'e. & o.e']):
-                            continue
-                        
-                        desc_val = str(row[desc_idx]).replace('\n', ' ').strip() if desc_idx is not None and row[desc_idx] else ""
-                        if not desc_val or desc_val.lower() in ['none', 'nan']:
-                            continue
-                        
-                        hsn_val = str(row[hsn_idx]).replace('\n', ' ').strip() if hsn_idx is not None and row[hsn_idx] else ""
-                        qty_val = str(row[qty_idx]).replace('\n', ' ').strip() if qty_idx is not None and row[qty_idx] else ""
-                        rate_val = str(row[rate_idx]).replace('\n', ' ').strip() if rate_idx is not None and row[rate_idx] else ""
-                        taxable_val = str(row[taxable_idx]).replace('\n', ' ').strip() if taxable_idx is not None and row[taxable_idx] else ""
-                        amount_val = str(row[amount_idx]).replace('\n', ' ').strip() if amount_idx is not None and row[amount_idx] else ""
-
-                        extracted_rows.append({
-                            "Status": "✅ Verified",
-                            "Source_File": filename,
-                            "Invoice_No": inv_no,
-                            "Invoice_Date": inv_date,
-                            "GSTIN": gstin,
-                            "Item_Description": desc_val,
-                            "HSN_SAC": hsn_val,
-                            "Quantity": qty_val,
-                            "Rate": rate_val,
-                            "Taxable_Value": taxable_val,
-                            "Total_Amount": amount_val
-                        })
+                page_text = page.extract_text()
+                if page_text:
+                    text += page_text + "\n"
     except Exception as e:
-        print(f"Error processing {filename}: {e}")
+        print(f"Error reading PDF {filename}: {e}")
+        return []
+
+    if not text.strip():
+        return []
+
+    prompt = f"""
+    You are an expert AI accountant and data extractor for Indian GST Invoices.
+    Analyze the invoice text below and extract all product/item line items into a strict JSON array format.
+    
+    If an invoice has multiple items, return multiple objects in the array.
+    If a field is missing, use an empty string "". Do not guess values.
+
+    Return ONLY a valid JSON array matching this exact schema:
+    [
+      {{
+        "Invoice_No": "string",
+        "Invoice_Date": "string",
+        "GSTIN": "string",
+        "Item_Description": "string",
+        "HSN_SAC": "string",
+        "Quantity": "string",
+        "Rate": "string",
+        "Taxable_Value": "string",
+        "Total_Amount": "string"
+      }}
+    ]
+
+    Invoice Text:
+    {text}
+    """
+
+    try:
+        model = genai.GenerativeModel('gemini-1.5-flash')
+        response = model.generate_content(prompt)
+        cleaned_text = response.text.strip()
         
-    return pd.DataFrame(extracted_rows)
+        # Strip markdown code blocks if the model included them
+        if cleaned_text.startswith("```json"):
+            cleaned_text = cleaned_text[7:]
+        if cleaned_text.startswith("```"):
+            cleaned_text = cleaned_text[3:]
+        if cleaned_text.endswith("```"):
+            cleaned_text = cleaned_text[:-3]
+            
+        items = json.loads(cleaned_text.strip())
+        
+        formatted_rows = []
+        for item in items:
+            formatted_rows.append({
+                "Status": "✅ AI Verified",
+                "Source_File": filename,
+                "Invoice_No": item.get("Invoice_No", ""),
+                "Invoice_Date": item.get("Invoice_Date", ""),
+                "GSTIN": item.get("GSTIN", ""),
+                "Item_Description": item.get("Item_Description", ""),
+                "HSN_SAC": item.get("HSN_SAC", ""),
+                "Quantity": item.get("Quantity", ""),
+                "Rate": item.get("Rate", ""),
+                "Taxable_Value": item.get("Taxable_Value", ""),
+                "Total_Amount": item.get("Total_Amount", "")
+            })
+        return formatted_rows
+    except Exception as e:
+        print(f"AI Extraction Error for {filename}: {e}")
+        return []
 
 @app.post("/api/preview")
 async def generate_preview(files: List[UploadFile] = File(...)):
-    all_dfs = []
+    all_rows = []
     for file in files:
         content = await file.read()
-        df = process_pdf(content, file.filename)
-        if not df.empty:
-            all_dfs.append(df)
+        rows = extract_with_gemini(content, file.filename)
+        all_rows.extend(rows)
         
-    if not all_dfs:
-        return JSONResponse({"success": False, "message": "No valid line item tables could be extracted."})
+    if not all_rows:
+        return JSONResponse({"success": False, "message": "AI could not extract structured line items from these PDFs."})
         
-    master_df = pd.concat(all_dfs, ignore_index=True).fillna("")
+    master_df = pd.DataFrame(all_rows).fillna("")
     
     return {
         "success": True,
@@ -129,25 +123,24 @@ async def generate_preview(files: List[UploadFile] = File(...)):
 
 @app.post("/api/convert")
 async def convert_to_excel(files: List[UploadFile] = File(...)):
-    all_dfs = []
+    all_rows = []
     for file in files:
         content = await file.read()
-        df = process_pdf(content, file.filename)
-        if not df.empty:
-            all_dfs.append(df)
+        rows = extract_with_gemini(content, file.filename)
+        all_rows.extend(rows)
         
-    if not all_dfs:
-        return JSONResponse({"success": False, "message": "No valid tables found."})
+    if not all_rows:
+        return JSONResponse({"success": False, "message": "No valid data found."})
         
-    master_df = pd.concat(all_dfs, ignore_index=True).fillna("")
+    master_df = pd.DataFrame(all_rows).fillna("")
     
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        master_df.to_excel(writer, index=False, sheet_name='Standard_GST_Export')
+        master_df.to_excel(writer, index=False, sheet_name='AI_Standard_GST_Export')
         
     output.seek(0)
     return Response(
         content=output.read(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=Standard_GST_Export.xlsx"}
+        headers={"Content-Disposition": "attachment; filename=AI_Standard_GST_Export.xlsx"}
     )
