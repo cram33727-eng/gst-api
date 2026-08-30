@@ -19,7 +19,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Configure Gemini AI 
+# Configure Gemini AI securely via Environment Variable
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
@@ -96,7 +96,6 @@ def extract_with_gemini(file_bytes, filename):
         return formatted_rows, None
         
     except Exception as e:
-        # Pass the exact Python error back so we can see what broke
         print(f"Extraction Error for {filename}: {e}")
         return [], str(e)
 
@@ -118,7 +117,6 @@ async def generate_preview(files: List[UploadFile] = File(...)):
             errors.append(f"{file.filename}: {err}")
         
     if not all_rows:
-        # Print the exact error on the red banner
         error_msg = " | ".join(errors) if errors else "AI returned empty data."
         return JSONResponse({"success": False, "message": f"AI Error: {error_msg}"})
         
